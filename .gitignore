@@ -1,0 +1,37 @@
+# Dependencies and build output
+node_modules/
+dist/
+
+# Local database, uploads and runtime data (personal, never commit)
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+uploads/
+
+# Archives (server.zip holds the database and uploads)
+*.zip
+
+# Secrets
+.env
+.env.*
+*.pem
+*.key
+
+# Generated photo sets and other personal or bulk generated images
+art-source/demo_sets/
+art-source/tools/animal_gen/out/
+art-source/tools/animal_gen/tails/
+
+# Python and tool clutter
+__pycache__/
+*.pyc
+*.log
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
