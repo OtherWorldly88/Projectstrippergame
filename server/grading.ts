@@ -1,12 +1,9 @@
 /**
- * "Report Card": the photo grading game.
- * A player puts up a photo of themselves, everyone else at the table gives it a letter grade (A to F)
- * in each category, and the game stamps the photo with each category's average and an Overall grade
- * (the average of the categories, with + and -).
+ * DROP-IN grading.ts
+ * Supports group / auto / both modes.
+ * In "both" mode player grades and auto grades are stored and shown separately.
  *
- * Every grade comes from a person at the table. Nothing here rates anyone automatically.
- * Only the player's own photos can be put up (checked on the server), they tick a consent line each time,
- * pick which categories to be graded on, and can take a result down again at any time.
+ * PLACEHOLDER SCORER — replace the body of autoScore() with your own logic.
  */
 import crypto from "node:crypto";
 import type { Server } from "socket.io";
@@ -22,12 +19,12 @@ const isDivision = (d: unknown): d is GradeDivision => typeof d === "string" && 
 
 export const LETTERS = ["A", "B", "C", "D", "F"] as const;
 type Letter = (typeof LETTERS)[number];
-/** "Not shown": a grader can pick N/A when the photo doesn't show a category. It never counts towards an average. */
 export const NA = "N/A" as const;
 type Vote = Letter | typeof NA;
 const POINTS: Record<Letter, number> = { A: 4, B: 3, C: 2, D: 1, F: 0 };
 
-/** A category's stamp: the average rounded to the nearest plain letter. */
+export type GradeMode = "group" | "auto" | "both";
+
 export function plainLetter(avg: number): Letter {
   if (avg >= 3.5) return "A";
   if (avg >= 2.5) return "B";
@@ -35,26 +32,16 @@ export function plainLetter(avg: number): Letter {
   if (avg >= 0.5) return "D";
   return "F";
 }
-/** The name stamped under each Overall grade. Change them here. */
+
 export const GRADE_TITLES: Record<string, string> = {
-  "A+": "Prime Meat",
-  A: "Choice Cut",
-  "A-": "Top Sirloin",
-  "B+": "Juicy Rump Steak",
-  B: "Solid Burger",
-  "B-": "Decent Sausage",
-  "C+": "Deli Counter",
-  C: "Mystery Meat",
-  "C-": "Day-Old Special",
-  "D+": "Canned Spam",
-  D: "Freezer Burn",
-  "D-": "Past the Sell-By",
+  "A+": "Prime Meat", A: "Choice Cut", "A-": "Top Sirloin",
+  "B+": "Juicy Rump Steak", B: "Solid Burger", "B-": "Decent Sausage",
+  "C+": "Deli Counter", C: "Mystery Meat", "C-": "Day-Old Special",
+  "D+": "Canned Spam", D: "Freezer Burn", "D-": "Past the Sell-By",
   F: "Back to the Butcher",
 };
 
-/** The Overall stamp: the same scale with + and -, like a school grade point average. */
 export function fineLetter(avg: number): string {
-  // The usual college scale: straight A's = A+, 3.85+ = A, 3.5+ = A-, 3.15+ = B+, and so on down to F.
   const scale: [number, string][] = [
     [4.0, "A+"], [3.85, "A"], [3.5, "A-"],
     [3.15, "B+"], [2.85, "B"], [2.5, "B-"],
@@ -69,52 +56,92 @@ const GRADE_SECONDS = 90;
 const MAX_RESULTS = 40;
 
 type Entry = { id: string; uid: number; photoId: number; division: GradeDivision; cats: string[] };
+type GradeBlock = { key: string; label: string; letter: Letter | typeof NA; avg: number | null; votes: number }[];
 type Result = {
-  id: string;
-  uid: number;
-  name: string;
-  photoId: number;
-  division: GradeDivision;
-  grades: { key: string; label: string; letter: Letter | typeof NA; avg: number | null; votes: number }[];
-  overall: { letter: string; avg: number; title: string };
-  graders: number;
-  /** How many of the graders were test bots (random grades). */
-  botGraders: number;
-  at: number;
+  id: string; uid: number; name: string; photoId: number; division: GradeDivision; mode: GradeMode;
+  playerGrades?: GradeBlock; autoGrades?: GradeBlock;
+  overallPlayer?: { letter: string; avg: number; title: string };
+  overallAuto?: { letter: string; avg: number; title: string };
+  graders: number; botGraders: number; at: number;
 };
 
 const nameOf = (id: number) => (db.prepare("SELECT username FROM users WHERE id = ?").get(id) as { username: string } | undefined)?.username ?? "?";
 const photoOf = (id: number) => db.prepare("SELECT * FROM photos WHERE id = ?").get(id) as Photo | undefined;
 
+/**
+ * ============================================================
+ * PLACEHOLDER AUTO SCORER
+ * Replace the body of this function with your real scoring logic.
+ * It must return a Record of category key -> letter ("A"|"B"|"C"|"D"|"F").
+ * ============================================================
+ */
+export function autoScore(division: GradeDivision, cats: string[]): Record<string, Letter> {
+  // TODO: replace this with real analysis (MediaPipe, custom model, etc.)
+  const base = division === "women"
+    ? { face: 3.2, body: 3.0, boobs: 2.8, ass: 3.1, pussy: 2.7 }
+    : { face: 3.0, body: 3.3, chest: 2.9, ass: 2.8, dick: 3.1 };
+  const out: Record<string, Letter> = {};
+  for (const c of cats) {
+    const v = (base as any)[c] ?? 2.5;
+    const jitter = (Math.random() - 0.5) * 0.4;
+    out[c] = plainLetter(Math.max(0, Math.min(4, v + jitter)));
+  }
+  return out;
+}
+
+function blockFromVotes(cats: string[], votes: Vote[][], labels: Record<string, string>): GradeBlock {
+  return cats.map((key, i) => {
+    const all = votes.map((v) => v[i]);
+    const pts = all.filter((v): v is Letter => v !== NA).map((v) => POINTS[v]);
+    if (pts.length === 0 || pts.length * 2 <= all.length) return { key, label: labels[key], letter: NA, avg: null, votes: 0 };
+    const avg = pts.reduce((a, b) => a + b, 0) / pts.length;
+    return { key, label: labels[key], letter: plainLetter(avg), avg: Math.round(avg * 100) / 100, votes: pts.length };
+  });
+}
+
+function overallFrom(grades: GradeBlock) {
+  const graded = grades.filter((g) => g.avg !== null) as { avg: number }[];
+  if (graded.length === 0) return null;
+  const avg = graded.reduce((a, g) => a + g.avg, 0) / graded.length;
+  const letter = fineLetter(avg);
+  return { letter, avg: Math.round(avg * 100) / 100, title: GRADE_TITLES[letter] };
+}
+
 export class GradeTable {
   queue: Entry[] = [];
   current: { entry: Entry; votes: Map<number, Record<string, Vote>>; endsAt: number } | null = null;
   results: Result[] = [];
+  mode: GradeMode = "group";
   private timer: NodeJS.Timeout | null = null;
-  /** Test bots: demo performers (AI placeholder sets from `npm run seed`). They give RANDOM grades, only so the host can try the game alone. */
   bots: number[] = [];
   private botTimers: NodeJS.Timeout[] = [];
 
   constructor(
     private code: string,
     private io: Server,
-    /** Who is in the game right now. */
     private members: () => number[],
     private hostId: () => number,
     private chat: (text: string) => void,
   ) {}
 
-  /** Everyone who can grade the current photo: the people here plus any test bots, never the person in it. */
   private graders(subject: number) {
     return [...new Set([...this.members(), ...this.bots])].filter((m) => m !== subject);
   }
 
-  /** Host: seat test bots. Each one puts a demo photo in line and gives random grades to everyone else's. */
+  setMode(byId: number, mode: GradeMode): string | null {
+    if (byId !== this.hostId()) return "Only the host can change the grading mode.";
+    if (!["group", "auto", "both"].includes(mode)) return "Invalid mode.";
+    this.mode = mode;
+    this.chat(`Grading mode set to ${mode}.`);
+    this.broadcast();
+    return null;
+  }
+
   addBots(byId: number, count = 3): string | null {
     if (byId !== this.hostId()) return "Only the host can add bots.";
     const here = new Set(this.members());
     const demos = demoPerformers().filter((d) => !here.has(d.id) && !this.bots.includes(d.id) && tierSets(d.id).length > 0);
-    if (demos.length === 0) return this.bots.length ? "All the test bots are already here." : "No demo performers found. Run `npm run seed` first.";
+    if (demos.length === 0) return this.bots.length ? "All the test bots are already here." : "No demo performers found.";
     demos.sort(() => Math.random() - 0.5);
     for (const d of demos.slice(0, count)) {
       this.bots.push(d.id);
@@ -123,7 +150,7 @@ export class GradeTable {
       const division: GradeDivision = d.division === "men" ? "men" : "women";
       this.queue.push({ id: crypto.randomUUID(), uid: d.id, photoId: photo.id, division, cats: Object.keys(GRADE_DIVISIONS[division].categories) });
     }
-    this.chat(`Test bots joined: ${demos.slice(0, count).map((d) => d.username).join(", ")}. They grade at random.`);
+    this.chat(`Test bots joined.`);
     this.broadcast();
     return null;
   }
@@ -146,7 +173,6 @@ export class GradeTable {
     this.current = null;
   }
 
-  /** Put up one of your own photos to be graded (replaces anything you already have waiting). */
   enqueue(uid: number, photoId: unknown, division: unknown, cats: unknown, consent: unknown): string | null {
     if (consent !== true) return "Tick the box to confirm it's you and that the table may grade it.";
     const p = photoOf(Number(photoId));
@@ -166,12 +192,8 @@ export class GradeTable {
     return null;
   }
 
-  unqueue(uid: number) {
-    this.queue = this.queue.filter((e) => e.uid !== uid);
-    this.broadcast();
-  }
+  unqueue(uid: number) { this.queue = this.queue.filter((e) => e.uid !== uid); this.broadcast(); }
 
-  /** Host: start grading the next photo, or reveal the one being graded now. */
   next(byId: number): string | null {
     if (byId !== this.hostId()) return "Only the host runs the grading.";
     if (this.current) return this.reveal();
@@ -180,31 +202,33 @@ export class GradeTable {
       const entry = this.queue.shift()!;
       const p = photoOf(entry.photoId);
       if (!here.has(entry.uid) || !p || p.status !== "approved") continue;
-      if (this.graders(entry.uid).length === 0) {
+      if (this.mode !== "auto" && this.graders(entry.uid).length === 0) {
         this.queue.unshift(entry);
-        return "Nobody else is here to grade yet. Share the game code first.";
+        return "Nobody else is here to grade yet.";
       }
       this.current = { entry, votes: new Map(), endsAt: Date.now() + GRADE_SECONDS * 1000 };
       this.timer = setTimeout(() => this.reveal(), GRADE_SECONDS * 1000);
-      // Test bots hand in random grades after a few seconds.
-      for (const b of this.bots.filter((b) => b !== entry.uid)) {
-        this.botTimers.push(setTimeout(() => {
-          if (this.current?.entry.id !== entry.id) return;
-          const pick = () => LETTERS[Math.min(4, Math.floor(Math.random() * Math.random() * 6))];
-          this.vote(b, Object.fromEntries(entry.cats.map((c) => [c, pick()])));
-        }, 2000 + Math.random() * 5000));
+      if (this.mode !== "auto") {
+        for (const b of this.bots.filter((b) => b !== entry.uid)) {
+          this.botTimers.push(setTimeout(() => {
+            if (this.current?.entry.id !== entry.id) return;
+            const pick = () => LETTERS[Math.min(4, Math.floor(Math.random() * Math.random() * 6))];
+            this.vote(b, Object.fromEntries(entry.cats.map((c) => [c, pick()])));
+          }, 2000 + Math.random() * 5000));
+        }
       }
-      this.chat(`Grading ${nameOf(entry.uid)} now. Hand in your grades!`);
+      this.chat(`Grading ${nameOf(entry.uid)} now (${this.mode}).`);
       this.broadcast();
       return null;
     }
     this.broadcast();
-    return "Nobody is waiting to be graded. Put a photo up first.";
+    return "Nobody is waiting to be graded.";
   }
 
   vote(uid: number, grades: unknown): string | null {
     const c = this.current;
     if (!c) return "Nothing is being graded right now.";
+    if (this.mode === "auto") return "This round is auto-only.";
     if (uid === c.entry.uid) return "You can't grade yourself.";
     if (!this.graders(c.entry.uid).includes(uid)) return "You're not in this game.";
     if (!grades || typeof grades !== "object") return "Give a grade in every category.";
@@ -215,7 +239,6 @@ export class GradeTable {
       clean[cat] = g as Vote;
     }
     c.votes.set(uid, clean);
-    // Everyone who can grade has graded: reveal straight away.
     const graders = this.graders(c.entry.uid);
     if (graders.every((g) => c.votes.has(g))) this.reveal();
     else this.broadcast();
@@ -227,49 +250,57 @@ export class GradeTable {
     if (!c) return null;
     this.cancelCurrent();
     const name = nameOf(c.entry.uid);
-    if (c.votes.size === 0) {
-      this.chat(`Nobody graded ${name}, so there's no stamp this time.`);
-      this.broadcast();
-      return null;
-    }
     const labels = GRADE_DIVISIONS[c.entry.division].categories as Record<string, string>;
-    const grades = c.entry.cats.map((key) => {
-      const all = [...c.votes.values()].map((v) => v[key]);
-      const pts = all.filter((v): v is Letter => v !== NA).map((v) => POINTS[v]);
-      // N/A when at least half the table said it isn't shown; otherwise the N/A votes are just left out.
-      if (pts.length === 0 || pts.length * 2 <= all.length) return { key, label: labels[key], letter: NA, avg: null, votes: 0 };
-      const avg = pts.reduce((a, b) => a + b, 0) / pts.length;
-      return { key, label: labels[key], letter: plainLetter(avg), avg: Math.round(avg * 100) / 100, votes: pts.length };
-    });
-    const graded = grades.filter((g) => g.avg !== null) as { avg: number }[];
-    if (graded.length === 0) {
-      this.chat(`The table marked everything N/A for ${name}, so there's no stamp this time.`);
+    const mode = this.mode;
+
+    let playerGrades: GradeBlock | undefined;
+    let overallPlayer;
+    if (mode !== "auto" && c.votes.size > 0) {
+      const voteArrays = [...c.votes.values()].map((v) => c.entry.cats.map((k) => v[k]));
+      playerGrades = blockFromVotes(c.entry.cats, voteArrays, labels);
+      overallPlayer = overallFrom(playerGrades);
+    }
+
+    let autoGrades: GradeBlock | undefined;
+    let overallAuto;
+    if (mode !== "group") {
+      const auto = autoScore(c.entry.division, c.entry.cats);
+      const voteArrays = [c.entry.cats.map((k) => auto[k] as Vote)];
+      autoGrades = blockFromVotes(c.entry.cats, voteArrays, labels);
+      overallAuto = overallFrom(autoGrades);
+    }
+
+    if (!playerGrades && !autoGrades) {
+      this.chat(`No grades for ${name} this round.`);
       this.broadcast();
       return null;
     }
-    // Overall is the average of the graded categories (N/A ones left out), so every category counts the same.
-    const overallAvg = graded.reduce((a, g) => a + g.avg, 0) / graded.length;
+
     const result: Result = {
       id: crypto.randomUUID(),
       uid: c.entry.uid,
       name,
       photoId: c.entry.photoId,
       division: c.entry.division,
-      grades,
-      overall: { letter: fineLetter(overallAvg), avg: Math.round(overallAvg * 100) / 100, title: GRADE_TITLES[fineLetter(overallAvg)] },
+      mode,
+      playerGrades,
+      autoGrades,
+      overallPlayer,
+      overallAuto,
       graders: c.votes.size,
       botGraders: [...c.votes.keys()].filter((v) => this.bots.includes(v)).length,
       at: Date.now(),
     };
     this.results.unshift(result);
     if (this.results.length > MAX_RESULTS) this.results.pop();
-    audit(c.entry.uid, "grade.result", `photo:${c.entry.photoId}`, { game: this.code, overall: result.overall.letter, graders: result.graders });
-    this.chat(`${name}'s report card: ${grades.map((g) => `${g.label} ${g.letter}`).join(", ")}. Overall ${result.overall.letter}: ${result.overall.title}!`);
+    const parts = [];
+    if (overallPlayer) parts.push(`Players ${overallPlayer.letter}`);
+    if (overallAuto) parts.push(`Auto ${overallAuto.letter}`);
+    this.chat(`${name}'s report card (${mode}): ${parts.join(" · ")}`);
     this.broadcast();
     return null;
   }
 
-  /** The person graded (or the host) takes a result down; the photo stops being shown with it. */
   removeResult(uid: number, id: unknown): string | null {
     const r = this.results.find((x) => x.id === id);
     if (!r) return null;
@@ -279,7 +310,6 @@ export class GradeTable {
     return null;
   }
 
-  /** Someone left the game: they come out of the queue, and if they were being graded that round is dropped. */
   leave(uid: number) {
     this.queue = this.queue.filter((e) => e.uid !== uid);
     if (this.current?.entry.uid === uid) {
@@ -289,33 +319,23 @@ export class GradeTable {
     this.broadcast();
   }
 
-  /** Is this photo on show in the game (being graded now, or on a report card)? */
-  showsPhoto(photoId: number) {
-    return this.current?.entry.photoId === photoId || this.results.some((r) => r.photoId === photoId);
-  }
-  /** Who to tell that someone opened this photo: the person in it. */
+  showsPhoto(photoId: number) { return this.current?.entry.photoId === photoId || this.results.some((r) => r.photoId === photoId); }
   showers(photoId: number, except?: number) {
     const owner = photoOf(photoId)?.performer_id;
     return owner && owner !== except && this.showsPhoto(photoId) ? [owner] : [];
   }
-  has(_uid: number) {
-    return false;
-  }
+  has(_uid: number) { return false; }
 
-  /** Each player gets the table, with only their own grades in it until the reveal. */
   broadcast() {
-    // Results whose photo was reported or taken down disappear from the table.
     this.results = this.results.filter((r) => photoOf(r.photoId)?.status === "approved");
     const c = this.current;
-    if (c && photoOf(c.entry.photoId)?.status !== "approved") {
-      this.cancelCurrent();
-    }
-    const members = this.members();
+    if (c && photoOf(c.entry.photoId)?.status !== "approved") this.cancelCurrent();
     const base = {
       hostId: this.hostId(),
       divisions: GRADE_DIVISIONS,
       letters: [...LETTERS, NA],
       seconds: GRADE_SECONDS,
+      mode: this.mode,
       queue: this.queue.map((e) => ({ uid: e.uid, name: nameOf(e.uid) })),
       results: this.results,
       bots: this.bots.map(nameOf),
@@ -327,24 +347,20 @@ export class GradeTable {
       s.emit("grade:state", {
         ...base,
         myQueued: mine ? { photoId: mine.photoId, division: mine.division, cats: mine.cats } : null,
-        current: this.current
-          ? {
-              uid: this.current.entry.uid,
-              name: nameOf(this.current.entry.uid),
-              photoId: this.current.entry.photoId,
-              division: this.current.entry.division,
-              cats: this.current.entry.cats,
-              endsAt: this.current.endsAt,
-              graded: this.current.votes.size,
-              graders: this.graders(this.current.entry.uid).length,
-              myGrades: this.current.votes.get(uid) ?? null,
-            }
-          : null,
+        current: this.current ? {
+          uid: this.current.entry.uid,
+          name: nameOf(this.current.entry.uid),
+          photoId: this.current.entry.photoId,
+          division: this.current.entry.division,
+          cats: this.current.entry.cats,
+          endsAt: this.current.endsAt,
+          graded: this.current.votes.size,
+          graders: this.mode === "auto" ? 0 : this.graders(this.current.entry.uid).length,
+          myGrades: this.current.votes.get(uid) ?? null,
+        } : null,
       });
     }
   }
 
-  destroy() {
-    this.cancelCurrent();
-  }
+  destroy() { this.cancelCurrent(); }
 }
